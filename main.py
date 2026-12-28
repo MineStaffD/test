@@ -1,3 +1,17 @@
+"""
+probe.py — автономная диагностика прохода Cloudflare на bandit.camp.
+
+В отличие от сниффера этот файл ничего не сниффит: он по очереди перебирает
+варианты окружения браузера, пытается пройти челлендж и складывает результат
+каждой попытки в /log и в /tmp/probe_results.jsonl.
+
+Запуск: python probe.py  (Render подхватит $PORT сам)
+Эндпоинты:
+  GET /      — статус прогона
+  GET /log   — полный JSON со всеми результатами
+  GET /health
+"""
+
 import os
 import gc
 import json
@@ -313,15 +327,16 @@ async def run_variant(p, variant):
     try:
         engine = getattr(p, variant["engine"])
 
-        launch_args = dict(args=BASE_ARGS + variant.get("args", []))
         if variant["engine"] == "chromium":
+            launch_args = dict(args=BASE_ARGS + variant.get("args", []))
             if variant["headless"] == "new":
                 launch_args["headless"] = False
                 launch_args["args"] = launch_args["args"] + ["--headless=new"]
             else:
                 launch_args["headless"] = True
         else:
-            launch_args["headless"] = True
+            # Firefox/WebKit не понимают chromium-флаги: с ними браузер просто не стартует
+            launch_args = dict(headless=True, args=[])
 
         ctx_kwargs = {
             "user_data_dir": user_data_dir,
@@ -342,9 +357,9 @@ async def run_variant(p, variant):
 
         if variant.get("stealth"):
             try:
-                from playwright_stealth import stealth_async
-                await stealth_async(page)
-                log.info(f"▶ [{name}] stealth применён")
+                from stealth import apply_stealth
+                applied = await apply_stealth(page)
+                log.info(f"▶ [{name}] stealth применён: {applied}")
             except Exception as e:
                 log.warning(f"▶ [{name}] stealth не применён: {e}")
 
