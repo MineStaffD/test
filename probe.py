@@ -30,7 +30,7 @@ from flask import Flask, jsonify, Response
 # ==================== НАСТРОЙКИ ====================
 PORT = int(os.getenv("PORT", 8080))
 TARGET = os.getenv("PROBE_TARGET", "https://bandit.camp")
-MAX_WAIT = int(os.getenv("PROBE_WAIT", "75"))       # сколько ждём прохода на один вариант
+MAX_WAIT = int(os.getenv("PROBE_WAIT", "120"))      # челлендж решается 50-75с, 120с — рабочий потолок
 PAUSE_BETWEEN = int(os.getenv("PROBE_PAUSE", "5"))  # пауза между вариантами
 RESULT_FILE = os.getenv("PROBE_RESULT_FILE", "/tmp/probe_results.jsonl")
 SHOTS_DIR = os.getenv("PROBE_SHOTS_DIR", "/tmp/probe_shots")
@@ -375,6 +375,39 @@ VARIANTS = [
         "headless": "classic",
         "stealth": True,
         "args": [],
+    },
+    # --- Варианты на базе прошедших (02, 03, 05, 07) для подтверждения стабильности ---
+    {
+        "name": "09_firefox_stealth_ua",
+        "engine": "firefox",
+        "headless": "classic",
+        "stealth": True,
+        "args": [],
+        "user_agent": CHROME_UA,
+    },
+    {
+        "name": "10_firefox_stealth_ru",
+        "engine": "firefox",
+        "headless": "classic",
+        "stealth": True,
+        "args": [],
+        "locale": "ru-RU",
+        "timezone": "Europe/Moscow",
+    },
+    {
+        "name": "11_chromium_classic_stealth_ua",
+        "engine": "chromium",
+        "headless": "classic",
+        "stealth": True,
+        "args": STEALTH_ON_ARGS + JS_BIG,
+        "user_agent": CHROME_UA,
+    },
+    {
+        "name": "12_chromium_new_stealth_repeat",
+        "engine": "chromium",
+        "headless": "new",
+        "stealth": True,
+        "args": STEALTH_ON_ARGS + JS_BIG,
     },
 ]
 
