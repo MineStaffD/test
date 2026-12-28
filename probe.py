@@ -25,7 +25,7 @@ import threading
 import traceback
 import tempfile
 from datetime import datetime, timezone
-from flask import Flask, jsonify
+from flask import Flask, jsonify, Response
 
 # ==================== НАСТРОЙКИ ====================
 PORT = int(os.getenv("PORT", 8080))
@@ -33,6 +33,7 @@ TARGET = os.getenv("PROBE_TARGET", "https://bandit.camp")
 MAX_WAIT = int(os.getenv("PROBE_WAIT", "75"))       # сколько ждём прохода на один вариант
 PAUSE_BETWEEN = int(os.getenv("PROBE_PAUSE", "5"))  # пауза между вариантами
 RESULT_FILE = os.getenv("PROBE_RESULT_FILE", "/tmp/probe_results.jsonl")
+SHOTS_DIR = os.getenv("PROBE_SHOTS_DIR", "/tmp/probe_shots")
 RUN_ONCE = os.getenv("PROBE_RUN_ONCE", "1") == "1"  # повторить круг ещё раз?
 
 CF_MARKERS = (
@@ -106,18 +107,96 @@ def health():
     return jsonify({"status": "ok"}), 200
 
 
+@app.route("/shot/<variant>", methods=["GET"])
+def get_shot(variant):
+    """Скриншот варианта глазами: отличить заглушку от реального челленджа."""
+    safe = os.path.basename(variant)
+    path = _atomic_shot_path(safe)
+    if not os.path.isfile(path):
+        return jsonify({"error": "нет скриншота", "variant": safe}), 404
+    with open(path, "rb") as f:
+        data = f.read()
+    return Response(data, mimetype="image/png",
+                    headers={"Cache-Control": "no-cache"})
+
+
+@app.route("/html/<variant>", methods=["GET"])
+def get_html(variant):
+    """Сырой HTML варианта — видно, что именно отдал Cloudflare."""
+    safe = os.path.basename(variant)
+    path = os.path.join(SHOTS_DIR, f"{safe}.html")
+    if not os.path.isfile(path):
+        return jsonify({"error": "нет html", "variant": safe}), 404
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        content = f.read()
+    return Response(content, mimetype="text/html",
+                    headers={"Cache-Control": "no-cache"})
+
+
+@app.route("/shots", methods=["GET"])
+def list_shots():
+    try:
+        files = sorted(os.listdir(SHOTS_DIR))
+    except Exception:
+        files = []
+    return jsonify({"dir": SHOTS_DIR, "files": files}), 200
+
+
 def run_flask():
     app.run(host="0.0.0.0", port=PORT, debug=False, use_reloader=False)
 
 
 # ==================== ПРОВЕРКИ СТРАНИЦЫ ====================
+def _atomic_shot_path(variant):
+    return os.path.join(SHOTS_DIR, f"{variant}.png")
+
+
+def _atomic_html_path(variant):
+    return os.path.join(SHOTS_DIR, f"{variant}.html")
+
+
+async def save_artifacts(page, variant):
+    """Скриншот и HTML страницы — чтобы видеть глазами, что отдаёт Cloudflare."""
+    paths = {}
+    try:
+        os.makedirs(SHOTS_DIR, exist_ok=True)
+    except Exception:
+        return paths
+
+    try:
+        png = _atomic_shot_path(variant)
+        await asyncio.wait_for(page.screenshot(path=png, full_page=False), timeout=15)
+        paths["screenshot"] = png
+    except Exception as e:
+        paths["screenshot_error"] = str(e)
+
+    try:
+        html = await asyncio.wait_for(page.content(), timeout=10)
+        hp = _atomic_html_path(variant)
+        with open(hp, "w", encoding="utf-8", errors="ignore") as f:
+            f.write(html)
+        paths["html"] = hp
+        paths["html_len"] = len(html)
+        low = html.lower()
+        paths["markers"] = {
+            "challenge_platform": "challenge-platform" in low,
+            "turnstile": "turnstile" in low,
+            "cf_chl_opt": "cf-chl-opt" in low,
+            "camo": "camo" in low,
+            "blocked_text": "you have been blocked" in low or "доступ ограничен" in low,
+        }
+    except Exception as e:
+        paths["html_error"] = str(e)
+    return paths
+
+
 async def page_probe(page):
     """Собирает отпечаток и состояние страницы, не падая при любой ошибке."""
     data = {
         "url": None, "title": None, "ua": None, "platform": None, "webdriver": None,
         "languages": None, "plugins": None, "hardware_concurrency": None,
         "device_memory": None, "challenge_iframes": [], "challenge_stage": False,
-        "heading": None, "body_len": 0,
+        "heading": None, "body_len": 0, "body_head": None,
     }
     try:
         data["url"] = page.url
@@ -319,6 +398,11 @@ async def run_variant(p, variant):
         "cookies": [],
         "probe": {},
         "timeline": [],
+        "artifacts": {},
+        "http_status": None,
+        "cf_ray": None,
+        "cf_mitigated": None,
+        "server": None,
         "error": None,
     }
 
@@ -359,14 +443,32 @@ async def run_variant(p, variant):
 
         if variant.get("stealth"):
             try:
-                from stealth import apply_stealth
-                applied = await apply_stealth(page)
-                log.info(f"▶ [{name}] stealth применён: {applied}")
+                import stealth as stealth_mod
+                applied = await stealth_mod.apply_stealth(page)
+                result["stealth_applied"] = bool(applied)
+                log.info(f"▶ [{name}] stealth применён: {applied} (файл {stealth_mod.__file__})")
             except Exception as e:
-                log.warning(f"▶ [{name}] stealth не применён: {e}")
+                result["stealth_applied"] = False
+                result["stealth_error"] = f"{type(e).__name__}: {e}"
+                log.error(f"⛔ [{name}] STEALTH НЕ ПРИМЕНЁН: {e} — результат варианта недействителен "
+                          f"(проверь, что stealth.py лежит рядом с probe.py)")
 
         log.info(f"▶ [{name}] переход на {TARGET}")
-        await page.goto(TARGET, wait_until="domcontentloaded", timeout=45000)
+        try:
+            response = await page.goto(TARGET, wait_until="domcontentloaded", timeout=45000)
+            if response is not None:
+                try:
+                    headers = response.headers
+                except Exception:
+                    headers = {}
+                result["http_status"] = getattr(response, "status", None)
+                result["cf_ray"] = headers.get("cf-ray")
+                result["cf_mitigated"] = headers.get("cf-mitigated")
+                result["server"] = headers.get("server")
+                log.info(f"▶ [{name}] HTTP {result['http_status']} server={result['server']!r} "
+                         f"cf-ray={result['cf_ray']} mitigated={result['cf_mitigated']}")
+        except Exception as e:
+            raise RuntimeError(f"Не удалось открыть страницу: {e}")
 
         t0 = time.time()
         title_first = None
@@ -412,11 +514,16 @@ async def run_variant(p, variant):
         result["title_first"] = title_first
         result["title_last"] = final.get("title")
         result["cookies"] = await cookies_of(page)
+        result["artifacts"] = await save_artifacts(page, name)
         result["ok"] = True
 
         if not result["passed"]:
+            art = result.get("artifacts") or {}
+            markers = art.get("markers") or {}
             log.info(f"❌ [{name}] не пройдено за {MAX_WAIT}с. "
-                     f"title={result['title_last']!r} iframes={len(final.get('challenge_iframes') or [])}")
+                     f"title={result['title_last']!r} iframes={len(final.get('challenge_iframes') or [])} "
+                     f"body_len={final.get('body_len')} markers={markers}")
+            log.info(f"🖼 [{name}] скриншот: /shot/{name} | html: /html/{name}")
 
     except Exception as e:
         result["error"] = f"{type(e).__name__}: {e}"
