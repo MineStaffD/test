@@ -15,6 +15,8 @@ probe.py — автономная диагностика прохода Cloudfla
 import os
 import gc
 import json
+import subprocess
+import sys
 import time
 import shutil
 import asyncio
@@ -434,12 +436,84 @@ async def run_variant(p, variant):
     return result
 
 
+# ==================== БРАУЗЕРЫ PLAYWRIGHT ====================
+BROWSERS = ("chromium", "firefox", "webkit")
+
+
+def _cache_dirs():
+    """Возможные пути к кэшу браузеров Playwright."""
+    dirs = []
+    env = os.getenv("PLAYWRIGHT_BROWSERS_PATH")
+    if env:
+        dirs.append(env)
+    dirs.append(os.path.expanduser("~/.cache/ms-playwright"))
+    dirs.append("/opt/render/.cache/ms-playwright")
+    dirs.append("/root/.cache/ms-playwright")
+    return dirs
+
+
+def _browser_present(name):
+    """Есть ли уже установленный движок в кэше."""
+    for base in _cache_dirs():
+        if not os.path.isdir(base):
+            continue
+        for entry in os.listdir(base):
+            if not entry.lower().startswith(name):
+                continue
+            path = os.path.join(base, entry)
+            try:
+                if any(os.scandir(path)):
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def ensure_browsers():
+    """Проверяет браузеры и ставит недостающие.
+
+    Билд обычно ставит их сам, но Render переиспользует кэш, поэтому
+    проверяем на старте — иначе все варианты падают с 'Executable doesn't exist'.
+    """
+    missing = [b for b in BROWSERS if not _browser_present(b)]
+    if not missing:
+        log.info(f"✅ Браузеры Playwright на месте: {', '.join(BROWSERS)}")
+        return True
+
+    log.warning(f"⚠️ Не найдены браузеры: {', '.join(missing)}. Ставлю при старте...")
+    ok = True
+    for name in missing:
+        cmd = [sys.executable, "-m", "playwright", "install", name]
+        log.info(f"⬇️ {' '.join(cmd)}")
+        try:
+            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=900)
+            if proc.returncode != 0:
+                ok = False
+                tail = ((proc.stderr or "") + (proc.stdout or ""))[-600:]
+                log.error(f"❌ {name} не установлен (код {proc.returncode}): {tail}")
+            else:
+                log.info(f"✅ {name} установлен.")
+        except Exception as e:
+            ok = False
+            log.error(f"❌ Ошибка установки {name}: {e}")
+
+    if not ok:
+        log.critical(
+            "Браузеры не встали. Build Command должен быть: "
+            "pip install -r requirements.txt && playwright install --with-deps chromium firefox webkit"
+        )
+    return ok
+
+
 # ==================== ПРОГОН ====================
 async def run_all():
     from playwright.async_api import async_playwright
 
     STATE["started"] = now_iso()
     log.info(f"=== PROBE START: вариантов {len(VARIANTS)}, ожидание до {MAX_WAIT}с на вариант ===")
+
+    if not ensure_browsers():
+        log.critical("Прогон отменён: браузеры недоступны.")
 
     async with async_playwright() as p:
         round_no = 0
